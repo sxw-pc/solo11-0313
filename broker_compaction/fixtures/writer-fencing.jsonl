@@ -1,0 +1,7 @@
+{"id":"writer-fencing-01","inputs":{"expected_offset":0,"key":"beacon-6","segment":"january","stream":"weather-buoys","value":"operating"},"op":"append"}
+{"id":"writer-fencing-02","inputs":{"expected_offset":1,"key":"beacon-6","segment":"january","stream":"weather-buoys","value":null},"op":"append"}
+{"id":"writer-fencing-03","inputs":{"expected_offset":1,"key":"outdated","segment":"february","stream":"weather-buoys","value":"ignored"},"op":"append"}
+{"id":"writer-fencing-04","inputs":{"expected_offset":2,"key":"outdated","segment":"february","stream":"weather-buoys","value":"ignored"},"op":"append"}
+{"id":"writer-fencing-05","inputs":{"expected_last":1,"segment":"january","stream":"weather-buoys"},"op":"seal"}
+{"id":"writer-fencing-06","inputs":{"expected_offset":2,"key":"outdated","segment":"january","stream":"weather-buoys","value":"ignored"},"op":"append"}
+{"id":"writer-fencing-07","inputs":{"expected_offset":2,"key":"beacon-9","segment":"february","stream":"weather-buoys","value":"operating"},"op":"append"}

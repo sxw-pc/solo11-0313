@@ -1,0 +1,16 @@
+{"id":"export-v-replica-01","inputs":{"expected_offset":0,"key":"beacon-6","segment":"january","stream":"weather-buoys","value":"operating"},"op":"append"}
+{"id":"export-v-replica-02","inputs":{"expected_offset":1,"key":"beacon-6","segment":"january","stream":"weather-buoys","value":null},"op":"append"}
+{"id":"export-v-replica-03","inputs":{"expected_last":1,"segment":"january","stream":"weather-buoys"},"op":"seal"}
+{"id":"export-v-replica-04","inputs":{"expected_offset":2,"key":"beacon-9","segment":"february","stream":"weather-buoys","value":"operating"},"op":"append"}
+{"id":"export-v-replica-05","inputs":{"authority":"port","holder":"log-manager","role":"custodian","stream":"weather-buoys"},"op":"appoint"}
+{"id":"export-v-replica-06","inputs":{"authority":"drive","holder":"disk-alpha","role":"device","stream":"weather-buoys"},"op":"appoint"}
+{"id":"export-v-replica-07","inputs":{"grant_id":"library","holder":"historian","role":"historian","start":0,"stream":"weather-buoys"},"op":"grant"}
+{"id":"export-v-replica-08","inputs":{"grant_id":"coastal","holder":"shift-lead","role":"reader","start":1,"stream":"weather-buoys"},"op":"grant"}
+{"id":"export-v-replica-09","inputs":{"grant_id":"island","holder":"replicator","role":"replica","start":0,"stream":"weather-buoys"},"op":"grant"}
+{"id":"export-v-replica-10","inputs":{"epoch":1,"grant_id":"library","holder":"historian","manifest":"f6fe06e3cc94de9e687210002ebe47e03ef94f5526d53d9016790861d64be563","segment":"january"},"op":"archive"}
+{"id":"export-v-replica-11","inputs":{"epoch":1,"grant_id":"library","holder":"historian","segment":"january"},"op":"history"}
+{"id":"export-v-replica-12","inputs":{"epoch":1,"grant_id":"library","holder":"historian","manifest":"f6fe06e3cc94de9e687210002ebe47e03ef94f5526d53d9016790861d64be563","segment":"january"},"op":"acknowledge"}
+{"id":"export-v-replica-13","inputs":{"epoch":1,"grant_id":"coastal","holder":"shift-lead","next_offset":2},"op":"advance"}
+{"id":"export-v-replica-14","inputs":{"authority":"port","holder":"log-manager","stream":"weather-buoys","through":1,"ticket":"winter-roll"},"op":"issue"}
+{"id":"export-v-replica-15","inputs":{"epoch":1,"grant_id":"island","holder":"replicator","manifest":"f6fe06e3cc94de9e687210002ebe47e03ef94f5526d53d9016790861d64be563","segment":"january"},"op":"acknowledge"}
+{"id":"export-v-replica-16","inputs":{"authority":"port","holder":"log-manager","stream":"weather-buoys","through":1,"ticket":"winter-roll"},"op":"issue"}
