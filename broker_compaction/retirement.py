@@ -32,8 +32,8 @@ def appoint(db, stream, authority, holder, role):
     text(stream)
     text(authority)
     text(holder)
-    if role not in ("custodian", "device"):
-        raise ValueError("role must be custodian or device")
+    if role not in ("custodian", "device", "compliance"):
+        raise ValueError("role must be custodian, device or compliance")
     if not stream_state(db, stream):
         return {"decision": "unknown_stream"}
     existing = one(db, "SELECT * FROM operators WHERE stream=? AND authority=?", (stream, authority))

@@ -49,6 +49,10 @@ def options(argv):
     play = commands.add_parser("play", help="apply an external UTF-8 JSON Lines recording")
     play.add_argument("path", type=Path)
     for name, handler in sorted(COMMANDS.items()):
+        if name == "legal-hold-read":
+            command = commands.add_parser(name, help=(handler.__doc__ or "").splitlines()[0])
+            command.add_argument("inputs", help="JSON object with the operation's inputs")
+            continue
         command = commands.add_parser(name, help=(handler.__doc__ or "").splitlines()[0])
         command.add_argument("request_id", help="durable idempotency key")
         command.add_argument("inputs", help="JSON object with the operation's inputs")
@@ -67,6 +71,14 @@ def main(argv=None):
                 connection.execute("BEGIN")
                 emit(snapshot(connection))
             return 0
+        if args.command == "legal-hold-read":
+            from .redaction import legal_hold_read
+
+            with closing(connect(args.db)) as connection:
+                result = submit_evidence(
+                    connection, args.command, json.loads(args.inputs), legal_hold_read)
+            emit(result)
+            return 0
         with closing(connect(args.db)) as connection:
             initialize(connection)
             if args.command == "init":
@@ -82,6 +94,13 @@ def main(argv=None):
     except (Invalid, ValueError, sqlite3.Error, OSError) as error:
         emit({"error": str(error)})
         return 2
+
+
+def submit_evidence(connection, operation, inputs, handler):
+    from inspect import signature
+
+    signature(handler).bind(connection, **inputs)
+    return handler(connection, **inputs)
 
 
 if __name__ == "__main__":

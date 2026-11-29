@@ -30,6 +30,24 @@ python -B -m broker_compaction --db ops.sqlite inspect-prefix inspect-1 '{"strea
 | Segment catalog | `append` fences expected offset and admits one open segment. `seal` binds the exact range and ordered values. `key-state` reports the current operational key. Offsets start at zero. A JSON `null` is a tombstone. |
 | Retention obligations | `grant`, `revoke`, `advance`, `read-live`, `reconstruct`, `acknowledge`, `archive`, `history`. The reader's horizon is its **next required** offset. Replica evidence binds the active grant epoch and exact segment digest. An exporter must preserve the exact ordered rows. |
 | Physical retirement | `appoint`, `inspect-prefix`, `issue`, `erase`, `recover`, `reconcile`, `cancel`. The operator and device have separately scoped credentials. Issue freezes a complete sealed prefix. Erase stores its durable receipt atomically with record deletion. Reconcile advances the live floor using that receipt. |
+| Limited redaction | `withhold`, `redact`, `legal-hold-read`. After a retirement is committed, a separately appointed compliance holder can remove routine access to a retired payload without moving the physical floor. The order binds per-field evidence of every carrier that still held the original value. |
+
+### Limited redaction after retirement
+
+When equipment is withdrawn, compliance may revoke routine access to an old payload while the duty operator must still see that the original write and its tombstone happened. `withhold order-id` freezes evidence for one committed retirement ticket and `redact order-id` applies the rewrite. Three carriers are masked together so a saved receipt cannot leak what the live path hides:
+
+* the original `append` request in `command_journal.inputs`,
+* any `history` response already saved in `command_journal.outcome`,
+* the verified `exports.bundle` for each retired segment.
+
+A redacted value becomes the placeholder `{"withheld": true, "digest": ...}`. Its digest binds the original offset/key/value record, so the placeholder stays distinct from a real JSON `null` tombstone and from another key's live value. The journal checksum chain is **not** rehashed: each masked row keeps its original checksum, and the audit classifies that documented break as authorized invisibility (`redaction_state_mismatch` only fires when a masked field no longer matches its order). Re-hashing the whole masked log and claiming the old history was re-verified would be a false positive, so the audit never does that.
+
+Two operational commitments are selectable per order:
+
+* `legal-hold` keeps the originals in a separate `legal_hold_material` table that never appears in a snapshot. `legal-hold-read` replays them only under dual credentials — the compliance appointment **and** a `reviewer` grant — and re-proves each item against its bound digest. The audit summary then reports `complete-with-legal-hold`.
+* `no-retention` keeps no original value. The audit still verifies every intact record independently but reports `incomplete-by-design` with the explicit `unverifiable_offsets`, an evidence-backed but deliberately incomplete replay scope.
+
+Re-sending the original `append` request under its old request ID returns the original confirmation; a different value riding that ID is refused. `history` answers a masked segment with `history_redacted` and never returns the hidden payload. `legal-hold-read` is evidence-only: it is not a journaled command and cannot be submitted through `play` or `submit`. A tamper drill on a database copy that changes an unprocessed record still produces a real `business_state_mismatch`, kept separate from the authorized redaction.
 
 Every operation takes `request_id` followed by a JSON object. In a JSONL recording each line has `id`, `op` and `inputs`. Request IDs are database-wide. Submitting the same operation and payload with the same ID returns its original decision. Submit a new request ID when reevaluating after an obligation changes. The CLI commits each recording line individually. When interrupted, repeat the original recording against the same database.
 

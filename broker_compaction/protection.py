@@ -46,7 +46,7 @@ def grant(db, stream, grant_id, holder, role, start=0):
     text(stream)
     text(grant_id)
     text(holder)
-    choice(role, ("reader", "replica", "historian"), "role")
+    choice(role, ("reader", "replica", "historian", "reviewer"), "role")
     integer(start, "start")
     current = stream_state(db, stream)
     if not current:
@@ -138,7 +138,17 @@ def history(db, grant_id, holder, epoch, segment):
         return {"decision": "archive_unavailable"}
     records = json.loads(saved["bundle"])
     current = segment_state(db, stream, segment)
-    if current["manifest"] != saved["manifest"] or digest([stream, segment, records]) != saved["manifest"]:
+    if current["manifest"] != saved["manifest"]:
+        return {"decision": "archive_inconsistent"}
+    from .redaction import verify_redacted_export
+
+    masked = verify_redacted_export(db, stream, segment, records)
+    if masked:
+        if masked.get("decision") == "archive_inconsistent":
+            return {"decision": "archive_inconsistent"}
+        return {"decision": "history_redacted", "manifest": saved["manifest"], "records": records,
+                "redaction": masked}
+    if digest([stream, segment, records]) != saved["manifest"]:
         return {"decision": "archive_inconsistent"}
     return {"decision": "history_available", "manifest": saved["manifest"], "records": records}
 

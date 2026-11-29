@@ -64,6 +64,10 @@ def dispatch(connection, operation, inputs):
 def submit(connection, request_id, operation, inputs):
     if not isinstance(request_id, str) or not request_id.strip():
         raise Invalid("a nonempty request ID is required")
+    from . import redaction
+
+    if operation in redaction.RESTRICTED_OPERATIONS:
+        raise Invalid(f"operation {operation!r} is evidence-only and cannot be journaled")
     contract(operation, inputs)
     serialized = encode(inputs)
     with connection:
@@ -72,9 +76,21 @@ def submit(connection, request_id, operation, inputs):
             "SELECT * FROM command_journal WHERE request_id=?", (request_id,)
         ).fetchone()
         if saved:
-            if saved["operation"] != operation or saved["inputs"] != serialized:
+            if saved["operation"] != operation:
                 raise Invalid(f"request ID already bound to another command: {request_id}")
-            return json.loads(saved["outcome"])
+            replay = json.loads(saved["outcome"])
+            if saved["inputs"] != serialized:
+                if not redaction.resend_matches(connection, saved["sequence"], inputs):
+                    raise Invalid(f"request ID already bound to another command: {request_id}")
+                # A retired write is re-sent with its original payload: return the
+                # stored confirmation without re-admitting anything below the floor.
+                if saved["operation"] == "append":
+                    return replay
+            if operation == "history" and replay.get("decision") == "history_available":
+                current = dispatch(connection, operation, inputs)
+                if current["decision"] == "history_redacted":
+                    return current
+            return replay
         last = connection.execute(
             "SELECT sequence, checksum FROM command_journal ORDER BY sequence DESC LIMIT 1"
         ).fetchone()
@@ -88,6 +104,9 @@ def submit(connection, request_id, operation, inputs):
         return result
 
 
+EVIDENCE_ONLY_TABLES = frozenset({"legal_hold_material"})
+
+
 def snapshot(connection):
     tables = connection.execute("""
         SELECT name FROM sqlite_schema
@@ -96,6 +115,8 @@ def snapshot(connection):
     """)
     result = {}
     for (name,) in tables:
+        if name in EVIDENCE_ONLY_TABLES:
+            continue
         quoted = '"' + name.replace('"', '""') + '"'
         result[name] = sorted(rows(connection, f"SELECT * FROM {quoted}"), key=encode)
     return result
@@ -115,35 +136,65 @@ def compare_state(current, rebuilt):
 
 
 def audit(source):
-    """Compare both decisions and the complete business state under one read view."""
+    """Compare both decisions and the complete business state under one read view.
+
+    Authorized redactions break per-row checksums in an evidence-backed way.
+    Those breaks are classified as proven invisibility rather than tampering;
+    the masked fields are re-verified separately, and any break outside an
+    applied redaction order remains a real mismatch.
+    """
+    from . import redaction
+
     differences = []
     count = 0
+    redaction_differences = []
+    redaction_report = []
     try:
         with closing(connect(source, existing=True)) as live, closing(connect(":memory:")) as rebuilt:
             live.execute("BEGIN")
             initialize(rebuilt)
+            coverage = redaction.load_coverage(live)
+            target_by_sequence = {target["sequence"]: target for target in coverage["targets"]}
             previous = "genesis"
             entries = live.execute("SELECT * FROM command_journal ORDER BY sequence")
             for entry in entries:
                 count += 1
                 fields = [entry[name] for name in ("sequence", "request_id", "operation", "inputs",
                                                    "outcome", "previous")]
-                if entry["sequence"] != count or entry["previous"] != previous or digest(fields) != entry["checksum"]:
+                checksum_valid = digest(fields) == entry["checksum"]
+                target = target_by_sequence.get(entry["sequence"])
+                if entry["sequence"] != count or entry["previous"] != previous or (
+                        not checksum_valid and target is None):
                     differences.append({"kind": "journal_mismatch", "sequence": entry["sequence"]})
+                if not checksum_valid and target is not None:
+                    if digest(entry["inputs"]) != target["redacted_digest"] \
+                            and digest(entry["outcome"]) != target["redacted_digest"]:
+                        differences.append({"kind": "redaction_state_mismatch",
+                                            "sequence": entry["sequence"],
+                                            "order_id": target["order_id"]})
                 previous = entry["checksum"]
                 try:
                     with rebuilt:
-                        decision = dispatch(rebuilt, entry["operation"], json.loads(entry["inputs"]))
-                    if encode(decision) != entry["outcome"]:
+                        decision = redaction.replay_entry(
+                            rebuilt, entry, coverage,
+                            lambda db, op, payload: dispatch(db, op, payload))
+                    if target is None and encode(decision) != entry["outcome"]:
                         differences.append({"kind": "decision_mismatch", "sequence": entry["sequence"],
                                             "request_id": entry["request_id"], "rebuilt": decision})
+                    if target is not None and encode(decision) != entry["outcome"]:
+                        differences.append({"kind": "redaction_replay_mismatch",
+                                            "sequence": entry["sequence"],
+                                            "order_id": target["order_id"]})
                 except (ValueError, sqlite3.Error) as error:
                     differences.append({"kind": "replay_mismatch", "sequence": entry["sequence"],
                                         "detail": str(error)})
             state = snapshot(live)
             differences.extend(compare_state(state, snapshot(rebuilt)))
+            redaction_differences, redaction_report = redaction.verify_applied_orders(live)
+            differences.extend(redaction_differences)
             if not count:
                 differences.append({"kind": "no_recorded_inputs"})
     except (sqlite3.Error, OSError) as error:
         differences.append({"kind": "database_mismatch", "detail": str(error)})
-    return {"verified": not differences, "commands": count, "differences": differences}
+    return {"verified": not differences, "commands": count, "differences": differences,
+            "redactions": redaction_report}

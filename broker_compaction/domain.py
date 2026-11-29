@@ -1,5 +1,6 @@
 """Compaction operations and initial schema in dependency order."""
-from . import catalog, protection, retirement
+from . import catalog, redaction, protection, retirement
 
-SCHEMA = catalog.SCHEMA + protection.SCHEMA + retirement.SCHEMA
-COMMANDS = {**catalog.COMMANDS, **protection.COMMANDS, **retirement.COMMANDS}
+SCHEMA = catalog.SCHEMA + redaction.SCHEMA + protection.SCHEMA + retirement.SCHEMA
+COMMANDS = {**catalog.COMMANDS, **redaction.COMMANDS, **protection.COMMANDS,
+            **retirement.COMMANDS}
