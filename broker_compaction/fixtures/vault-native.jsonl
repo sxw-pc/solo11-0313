@@ -1,0 +1,5 @@
+{"id":"vault-01","op":"append","inputs":{"stream":"breakwater","segment":"winter","expected_offset":0,"key":"light","value":"lit"}}
+{"id":"vault-02","op":"append","inputs":{"stream":"breakwater","segment":"winter","expected_offset":1,"key":"light","value":null}}
+{"id":"vault-03","op":"seal","inputs":{"stream":"breakwater","segment":"winter","expected_last":1}}
+{"id":"vault-04","op":"grant","inputs":{"stream":"breakwater","grant_id":"archive-duty","holder":"records","role":"historian"}}
+{"id":"vault-05","op":"archive","inputs":{"epoch":1,"grant_id":"archive-duty","holder":"records","segment":"winter","manifest":"3c4ee2960f4d3d4b588f2433ed1482fb2dc6c790dc9ee2f6b8cebe35f4bfdfe3"}}

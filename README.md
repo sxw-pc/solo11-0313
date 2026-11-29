@@ -38,3 +38,15 @@ A prefix may include older values only when removing it preserves each current l
 The final demo leaves the withdrawn beacon absent in live state, admits live reads from offset 2 and preserves the old value plus its tombstone for the authorized historian. `reconstruct` independently folds the complete retained suffix, checks it has no holes, and returns the current live key map. A reader whose own horizon exceeds the suffix start cannot reconstruct from that grant. SQLite models the device and hot log. Erasure acts on modeled rows. Roles are synthetic local identifiers and input recordings remain private operational evidence in the audit database.
 
 The audit rebuilds an empty schema from journal inputs and compares every stored outcome and every materialized business row, including archive contents, receipts and the live floor. It reads a single database snapshot. Its checksum chain detects accidental journal edits. The workbench assumes a trusted local operator and has no external signed checkpoint.
+
+## File vault and an independent restore client
+
+An authorized historian can publish a verified native segment to a local file vault. The vault keeps the immutable bundle as a file and the package and ticket catalog in its own SQLite database. A restore ticket names one receiver and one client. Applying the ticket materializes the original rows in the separate client database and records a receipt in the same client transaction. The vault records confirmation only after it checks the receipt and the client's actual rows against the native segment manifest.
+
+```powershell
+python -B -m broker_compaction.archive_cli --vault ./vault-demo demo --broker ./vault-broker.sqlite --client-path ./vault-client.sqlite
+```
+
+The demo applies the bundled `vault-native` recording, publishes the segment, issues the ticket, restores the value and tombstone, then confirms the client receipt. Use `python -B -m broker_compaction.archive_cli --vault ./vault-demo --help` for the individual `publish`, `issue`, `apply`, `confirm`, and `status` commands. After `apply`, the client may already hold restored rows while the vault reports a pending confirmation. Repeating the same demo with the same paths reuses the ticket, rows, and receipt.
+
+This is a local restore service under the workbench's trusted identities. Native broker archiving and physical retirement keep their existing responsibilities. The native `audit` continues to cover the broker journal and business tables. The vault independently checks stored bundle and client bytes when it handles a restore.
