@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS exports (
     manifest TEXT NOT NULL, bundle TEXT NOT NULL, PRIMARY KEY(stream, segment),
     FOREIGN KEY(stream, segment) REFERENCES segments
 );
+CREATE TABLE IF NOT EXISTS delegations (
+    delegation TEXT PRIMARY KEY, transfer TEXT NOT NULL,
+    grant_id TEXT NOT NULL REFERENCES grants, holder TEXT NOT NULL, epoch INTEGER NOT NULL,
+    stream TEXT NOT NULL, segment TEXT NOT NULL, manifest TEXT NOT NULL, active INTEGER NOT NULL
+);
 """
 
 
@@ -75,6 +80,31 @@ def revoke(db, grant_id, holder, epoch, role):
         return {"decision": "grant_fenced"}
     db.execute("UPDATE grants SET active=0 WHERE grant_id=?", (grant_id,))
     return {"decision": "grant_revoked", "role": role}
+
+
+def delegate(db, grant_id, holder, epoch, segment, manifest, transfer, delegation):
+    """Grant one vault transfer a durable, single-segment history read delegation."""
+    text(segment)
+    text(manifest)
+    text(transfer, "transfer")
+    text(delegation, "delegation")
+    row = grant_row(db, grant_id, holder, epoch, "historian")
+    if not row:
+        return {"decision": "historian_fenced"}
+    stream = row["stream"]
+    target = segment_state(db, stream, segment)
+    if not target or target["phase"] != "sealed" or target["manifest"] != manifest:
+        return {"decision": "delegation_manifest_mismatch"}
+    saved = one(db, "SELECT * FROM delegations WHERE delegation=?", (delegation,))
+    if saved:
+        bound = (saved["transfer"], saved["grant_id"], saved["holder"], saved["epoch"],
+                 saved["stream"], saved["segment"], saved["manifest"])
+        if bound != (transfer, grant_id, holder, epoch, stream, segment, manifest):
+            return {"decision": "delegation_bound"}
+        return {"decision": "delegation_granted", "delegation": delegation}
+    db.execute("INSERT INTO delegations VALUES (?,?,?,?,?,?,?,?,1)",
+               (delegation, transfer, grant_id, holder, epoch, stream, segment, manifest))
+    return {"decision": "delegation_granted", "delegation": delegation}
 
 
 def advance(db, grant_id, holder, epoch, next_offset):
@@ -141,6 +171,50 @@ def history(db, grant_id, holder, epoch, segment):
     if current["manifest"] != saved["manifest"] or digest([stream, segment, records]) != saved["manifest"]:
         return {"decision": "archive_inconsistent"}
     return {"decision": "history_available", "manifest": saved["manifest"], "records": records}
+
+
+def delegation_for(db, transfer, grant_id, holder, epoch, segment):
+    return one(db, """SELECT * FROM delegations
+        WHERE transfer=? AND grant_id=? AND holder=? AND epoch=? AND segment=? AND active=1""",
+               (transfer, grant_id, holder, epoch, segment))
+
+
+def history_slice(db, grant_id, holder, epoch, segment, start, limit, transfer=None):
+    """Read one bounded slice of a sealed segment under live or delegated authority."""
+    text(segment)
+    integer(start, "start")
+    integer(limit, "limit", 1)
+    if limit > 100:
+        raise ValueError("limit must not exceed 100")
+    grant = grant_row(db, grant_id, holder, epoch, "historian")
+    delegated = None
+    if grant:
+        stream = grant["stream"]
+    else:
+        if transfer is None:
+            return {"decision": "historian_fenced"}
+        text(transfer, "transfer")
+        delegated = delegation_for(db, transfer, grant_id, holder, epoch, segment)
+        if not delegated:
+            return {"decision": "historian_fenced"}
+        stream = delegated["stream"]
+    target = segment_state(db, stream, segment)
+    if not target or target["manifest"] is None:
+        return {"decision": "segment_not_sealed"}
+    if delegated and delegated["manifest"] != target["manifest"]:
+        return {"decision": "delegation_manifest_mismatch"}
+    first, last = target["first_offset"], target["last_offset"]
+    if not first <= start <= last + 1:
+        return {"decision": "slice_range_unavailable", "minimum": first, "maximum": last + 1}
+    records = rows(db, """SELECT offset,key,value FROM log_records
+        WHERE stream=? AND segment=? AND offset>=? ORDER BY offset LIMIT ?""",
+                   (stream, segment, start, limit))
+    if len(records) != min(limit, last + 1 - start) or any(
+            record["offset"] != start + index for index, record in enumerate(records)):
+        return {"decision": "slice_inconsistent", "start": start}
+    return {"decision": "history_slice_available", "stream": stream, "segment": segment,
+            "manifest": target["manifest"], "first_offset": first, "last_offset": last,
+            "records": records, "next_offset": start + len(records)}
 
 
 def blocking_readers(db, stream, through):
@@ -218,5 +292,6 @@ def verified_archive(db, stream, segment, manifest):
         return False
 
 
-COMMANDS = {"grant": grant, "revoke": revoke, "advance": advance, "acknowledge": acknowledge,
-            "archive": archive, "history": history, "read-live": read_live, "reconstruct": reconstruct}
+COMMANDS = {"grant": grant, "revoke": revoke, "delegate": delegate, "advance": advance,
+            "acknowledge": acknowledge, "archive": archive, "history": history,
+            "read-live": read_live, "reconstruct": reconstruct}

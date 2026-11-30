@@ -26,6 +26,28 @@ def options(argv):
     publish.add_argument("epoch", type=int)
     publish.add_argument("segment")
 
+    begin = commands.add_parser("begin", help="open a staged transfer for one sealed segment")
+    begin.add_argument("--broker", type=Path, required=True)
+    begin.add_argument("grant_id")
+    begin.add_argument("holder")
+    begin.add_argument("epoch", type=int)
+    begin.add_argument("segment")
+
+    step = commands.add_parser("step", help="stage one bounded native slice of an open transfer")
+    step.add_argument("--broker", type=Path, required=True)
+    step.add_argument("transfer")
+    step.add_argument("--limit", type=int, default=2)
+
+    finalize = commands.add_parser("finalize", help="verify and install a fully staged transfer")
+    finalize.add_argument("--broker", type=Path, required=True)
+    finalize.add_argument("transfer")
+
+    abort = commands.add_parser("abort", help="discard an open transfer and its staging file")
+    abort.add_argument("transfer")
+
+    transfer = commands.add_parser("transfer", help="read one transfer's staged progress")
+    transfer.add_argument("transfer")
+
     issue = commands.add_parser("issue", help="issue a restore ticket")
     for name in ("package", "publisher", "ticket", "holder", "client"):
         issue.add_argument(name)
@@ -69,7 +91,9 @@ def main(argv=None):
     if command == "demo":
         arguments["broker_path"] = arguments.pop("broker")
     actions = {"demo": demo, "publish": vault.publish, "issue": vault.issue, "apply": vault.apply,
-               "confirm": vault.confirm, "status": vault.status}
+               "confirm": vault.confirm, "status": vault.status, "begin": vault.begin,
+               "step": vault.step, "finalize": vault.finalize, "abort": vault.abort,
+               "transfer": vault.transfer_status}
     try:
         emit(actions[command](**arguments))
     except (ValueError, sqlite3.Error, OSError) as error:

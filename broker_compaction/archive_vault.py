@@ -1,12 +1,14 @@
 """A local immutable archive vault with a separate restore receipt ledger."""
 from contextlib import closing
+from hashlib import sha256
 import json
 import os
 import sqlite3
 from pathlib import Path
 import tempfile
 
-from .protection import grant_row, history
+from .catalog import segment_state
+from .protection import grant_row, history, history_slice
 from .state import digest, encode, one, rows
 from .store import connect
 from .validation import integer, text
@@ -27,7 +29,27 @@ CREATE TABLE IF NOT EXISTS restore_tickets (
     client TEXT NOT NULL,
     receipt TEXT
 );
+CREATE TABLE IF NOT EXISTS transfers (
+    transfer TEXT PRIMARY KEY,
+    package TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    segment TEXT NOT NULL,
+    manifest TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    first_offset INTEGER NOT NULL,
+    last_offset INTEGER NOT NULL,
+    staged INTEGER NOT NULL,
+    staged_bytes INTEGER NOT NULL,
+    next_offset INTEGER NOT NULL,
+    checkpoint TEXT NOT NULL,
+    phase TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_transfer ON transfers(package) WHERE phase='open';
 """
+
+VAULT_TABLES = {"packages", "restore_tickets", "transfers"}
 
 CLIENT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS client_identity (
@@ -67,7 +89,7 @@ def open_vault(root):
     root.mkdir(parents=True, exist_ok=True)
     database = connect(root / "vault.sqlite")
     try:
-        check_database(database, {"packages", "restore_tickets"})
+        check_database(database, VAULT_TABLES)
         database.executescript(VAULT_SCHEMA)
     except (VaultError, sqlite3.Error):
         database.close()
@@ -108,6 +130,226 @@ def install(path, bundle):
 
 def file_for(root, package_id):
     return root / "objects" / f"{package_id}.json"
+
+
+def staging_for(root, package_id):
+    return root / "staging" / f"{package_id}.part"
+
+
+def transfer_header(stream, segment):
+    return b"[" + encode(stream).encode("utf-8") + b"," + encode(segment).encode("utf-8") + b","
+
+
+def update_from_file(hasher, path):
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            hasher.update(chunk)
+    return hasher
+
+
+def digest_file(path):
+    return update_from_file(sha256(), path).hexdigest()
+
+
+def verify_staging(root, entry):
+    """Bind the staging file to its persisted checkpoint, discarding any torn tail."""
+    path = staging_for(root, entry["package"])
+    if not path.is_file():
+        raise VaultError("the transfer staging file is missing")
+    if path.stat().st_size < entry["staged_bytes"]:
+        raise VaultError("the transfer staging file is shorter than its checkpoint")
+    os.truncate(path, entry["staged_bytes"])
+    hasher = update_from_file(sha256(transfer_header(entry["stream"], entry["segment"])), path)
+    if hasher.hexdigest() != entry["checkpoint"]:
+        raise VaultError("the staging file does not match its transfer checkpoint")
+    return hasher, path
+
+
+def transfer_state(entry, decision):
+    return {"decision": decision, "transfer": entry["transfer"], "package": entry["package"],
+            "stream": entry["stream"], "segment": entry["segment"], "manifest": entry["manifest"],
+            "staged": entry["staged"], "next_offset": entry["next_offset"],
+            "checkpoint": entry["checkpoint"]}
+
+
+def begin(broker, root, grant_id, holder, epoch, segment):
+    """Open a staged transfer for one sealed segment under a live historian grant."""
+    text(segment)
+    integer(epoch, "epoch", 1)
+    with closing(connect(broker, existing=True)) as source, closing(open_vault(root)) as vault, vault:
+        source.execute("BEGIN")
+        grant = grant_row(source, grant_id, holder, epoch, "historian")
+        if not grant:
+            raise VaultError("the archive publisher needs a current historian grant")
+        stream = grant["stream"]
+        target = segment_state(source, stream, segment)
+        if not target or target["manifest"] is None:
+            raise VaultError("the native segment is not sealed")
+        manifest = target["manifest"]
+        package = digest([stream, segment, manifest])
+        transfer = digest(["vault-transfer", stream, segment, manifest, grant_id, holder, epoch])
+        vault.execute("BEGIN IMMEDIATE")
+        current = one(vault, "SELECT * FROM transfers WHERE transfer=?", (transfer,))
+        if current and current["phase"] == "open":
+            return transfer_state(current, "transfer_started")
+        if current:
+            raise VaultError(f"the transfer is already {current['phase']}")
+        prior = one(vault, "SELECT * FROM transfers WHERE package=? AND phase='open'", (package,))
+        path = staging_for(root, package)
+        if prior:
+            authorized = grant_row(source, prior["grant_id"], prior["holder"], prior["epoch"],
+                                   "historian") or one(
+                source, "SELECT 1 FROM delegations WHERE transfer=? AND active=1", (prior["transfer"],))
+            if authorized:
+                raise VaultError("the earlier transfer for this segment is still authorized")
+            verify_staging(root, prior)
+            vault.execute("UPDATE transfers SET phase='superseded' WHERE transfer=?", (prior["transfer"],))
+            entry = {**prior, "transfer": transfer, "grant_id": grant_id, "holder": holder, "epoch": epoch}
+            decision = "transfer_adopted"
+        else:
+            if path.exists():
+                path.unlink()  # an orphaned staging file has no fetch provenance
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as staged:
+                staged.write(b"[")
+                staged.flush()
+                os.fsync(staged.fileno())
+            entry = {"transfer": transfer, "package": package, "stream": stream, "segment": segment,
+                     "manifest": manifest, "grant_id": grant_id, "holder": holder, "epoch": epoch,
+                     "first_offset": target["first_offset"], "last_offset": target["last_offset"],
+                     "staged": 0, "staged_bytes": 1, "next_offset": target["first_offset"],
+                     "checkpoint": sha256(transfer_header(stream, segment) + b"[").hexdigest()}
+            decision = "transfer_started"
+        vault.execute("INSERT INTO transfers VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (transfer, package, stream, segment, manifest, grant_id, holder, epoch,
+                       target["first_offset"], target["last_offset"], entry["staged"],
+                       entry["staged_bytes"], entry["next_offset"], entry["checkpoint"], "open"))
+        return transfer_state(entry, decision)
+
+
+def step(broker, root, transfer, limit=2):
+    """Read one bounded native slice and append it to the transfer's staging file."""
+    text(transfer, "transfer")
+    integer(limit, "limit", 1)
+    with closing(open_vault(root)) as vault, vault:
+        vault.execute("BEGIN IMMEDIATE")
+        entry = one(vault, "SELECT * FROM transfers WHERE transfer=?", (transfer,))
+        if not entry or entry["phase"] != "open":
+            raise VaultError("the transfer is not open")
+        if entry["next_offset"] > entry["last_offset"]:
+            return {"decision": "transfer_drained", "transfer": transfer, "staged": entry["staged"]}
+        hasher, path = verify_staging(root, entry)
+        with closing(connect(broker, existing=True)) as source:
+            source.execute("BEGIN")
+            result = history_slice(source, entry["grant_id"], entry["holder"], entry["epoch"],
+                                   entry["segment"], entry["next_offset"], limit, transfer=transfer)
+        if result["decision"] != "history_slice_available":
+            raise VaultError(result["decision"])
+        if result["manifest"] != entry["manifest"]:
+            raise VaultError("the native segment manifest changed during the transfer")
+        staged = entry["staged"]
+        blobs = []
+        for record in result["records"]:
+            blob = (b"," if staged else b"") + encode(record).encode("utf-8")
+            blobs.append(blob)
+            hasher.update(blob)
+            staged += 1
+        with path.open("ab") as handle:
+            for blob in blobs:
+                handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        checkpoint = hasher.hexdigest()
+        staged_bytes = entry["staged_bytes"] + sum(len(blob) for blob in blobs)
+        vault.execute("UPDATE transfers SET staged=?,staged_bytes=?,next_offset=?,checkpoint=? "
+                      "WHERE transfer=?",
+                      (staged, staged_bytes, result["next_offset"], checkpoint, transfer))
+    return {"decision": "transfer_staged", "transfer": transfer, "staged": staged,
+            "next_offset": result["next_offset"], "read": len(result["records"]),
+            "offsets": [record["offset"] for record in result["records"]], "checkpoint": checkpoint}
+
+
+def finalize(broker, root, transfer):
+    """Verify a fully staged transfer against its native manifest and install the package."""
+    text(transfer, "transfer")
+    with closing(open_vault(root)) as vault, vault:
+        vault.execute("BEGIN IMMEDIATE")
+        entry = one(vault, "SELECT * FROM transfers WHERE transfer=?", (transfer,))
+        if not entry or entry["phase"] == "superseded":
+            raise VaultError("the transfer is not open")
+        if entry["phase"] == "done":
+            return {"decision": "vault_archived", "package": entry["package"],
+                    "records": entry["staged"], "transfer": transfer}
+        if entry["staged"] != entry["last_offset"] - entry["first_offset"] + 1 or (
+                entry["next_offset"] != entry["last_offset"] + 1):
+            raise VaultError("the transfer has not staged the whole segment")
+        with closing(connect(broker, existing=True)) as source:
+            source.execute("BEGIN")
+            target = segment_state(source, entry["stream"], entry["segment"])
+        if not target or target["manifest"] != entry["manifest"]:
+            raise VaultError("the native segment manifest no longer matches the transfer")
+        path = staging_for(root, entry["package"])
+        object_path = file_for(root, entry["package"])
+        if path.exists():
+            verify_staging(root, entry)
+            with path.open("ab") as handle:
+                handle.write(b"]")
+                handle.flush()
+                os.fsync(handle.fileno())
+            hasher = update_from_file(sha256(transfer_header(entry["stream"], entry["segment"])),
+                                      path)
+            hasher.update(b"]")
+            if hasher.hexdigest() != entry["manifest"]:
+                raise VaultError("the staged records do not match the native segment manifest")
+            if object_path.exists():
+                if digest_file(object_path) != digest_file(path):
+                    raise VaultError("an existing archive file has different bytes")
+                path.unlink()
+            else:
+                object_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(path, object_path)
+        elif object_path.exists():
+            hasher = update_from_file(sha256(transfer_header(entry["stream"], entry["segment"])),
+                                      object_path)
+            hasher.update(b"]")
+            if hasher.hexdigest() != entry["manifest"]:
+                raise VaultError("an existing archive file has different bytes")
+        else:
+            raise VaultError("the transfer staging file is missing")
+        saved = one(vault, "SELECT * FROM packages WHERE package=?", (entry["package"],))
+        if saved:
+            if saved["publisher"] != entry["holder"]:
+                raise VaultError("the archive package is already bound to another publisher")
+        else:
+            vault.execute("INSERT INTO packages VALUES (?,?,?,?,?)",
+                          (entry["package"], entry["stream"], entry["segment"],
+                           entry["manifest"], entry["holder"]))
+        vault.execute("UPDATE transfers SET phase='done' WHERE transfer=?", (transfer,))
+    return {"decision": "vault_archived", "package": entry["package"],
+            "records": entry["staged"], "transfer": transfer}
+
+
+def abort(root, transfer):
+    """Discard an open transfer and its single staging file."""
+    text(transfer, "transfer")
+    with closing(open_vault(root)) as vault, vault:
+        vault.execute("BEGIN IMMEDIATE")
+        entry = one(vault, "SELECT * FROM transfers WHERE transfer=?", (transfer,))
+        if not entry or entry["phase"] != "open":
+            raise VaultError("the transfer is not open")
+        vault.execute("DELETE FROM transfers WHERE transfer=?", (transfer,))
+        staging_for(root, entry["package"]).unlink(missing_ok=True)
+    return {"decision": "transfer_aborted", "transfer": transfer}
+
+
+def transfer_status(root, transfer):
+    """Report one transfer's persisted staged progress."""
+    text(transfer, "transfer")
+    with closing(open_vault(root)) as vault:
+        entry = one(vault, "SELECT * FROM transfers WHERE transfer=?", (transfer,))
+    if not entry:
+        raise VaultError("the transfer is unknown")
+    return {"decision": "transfer_status", **entry}
 
 
 def publish(broker, root, grant_id, holder, epoch, segment):
